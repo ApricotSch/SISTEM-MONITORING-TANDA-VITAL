@@ -1,15 +1,4 @@
-"""
-Dashboard V9 - tampilan klinis (untuk dokter), ringan.
-
-Dua mode:
-  LIVE   : ECG 10 detik terakhir bergulir + kartu HR/RR/BP terbaru.
-           Hanya aktif jika sesi sedang direkam DAN "Follow LIVE" dicentang.
-  REVIEW : seluruh sinyal sesi bisa dilihat. Strip ringkasan (overview) di bawah
-           menampilkan seluruh sesi; jendela 10/30/60 detik digeser dengan slider,
-           tombol < >, atau klik pada strip ringkasan. Tidak ada timer yang jalan.
-
-Semua keperluan RM (rasio, statistik, tabel) ada di script terpisah, bukan di sini.
-"""
+"""Dashboard web untuk pemantauan tanda vital dan peninjauan rekaman ECG."""
 import atexit
 import csv
 import io
@@ -31,7 +20,7 @@ from plotly.subplots import make_subplots
 from pymongo import MongoClient
 from scipy.signal import butter, sosfilt, sosfilt_zi
 
-# ============================ konfigurasi ============================
+# Konfigurasi dashboard.
 DB_CONFIG = {
     "host": "localhost",
     "port": 27017,
@@ -42,14 +31,14 @@ DB_CONFIG = {
 WIB = ZoneInfo("Asia/Jakarta")
 FS = 128
 CHUNK_SEC = 0.5
-LIVE_WINDOW_SEC = 10          # lebar jendela ECG saat LIVE
-LIVE_WARMUP_SEC = 2           # data tambahan di kiri jendela hanya untuk pemanasan filter
-LIVE_FRESH_SEC = 15.0         # sesi non-dashboard dianggap aktif bila data masuk < 15 s lalu
-WIN_CHOICES = [10, 30, 60]    # pilihan lebar jendela REVIEW (detik)
-OVERVIEW_BUCKETS = 1500       # titik maksimum pada strip ringkasan
-TREND_LIVE_SEC = 1800         # tren saat LIVE hanya menampilkan 30 menit terakhir
+LIVE_WINDOW_SEC = 10
+LIVE_WARMUP_SEC = 2  # Pemanasan filter LIVE.
+LIVE_FRESH_SEC = 15.0  # Batas kesegaran data sesi (detik).
+WIN_CHOICES = [10, 30, 60]
+OVERVIEW_BUCKETS = 1500
+TREND_LIVE_SEC = 1800
 TREND_MAX_POINTS = 1500
-SHOW_BENCHMARK = os.environ.get("SHOW_BENCHMARK") == "1"   # sembunyikan pasien "Benchmark_*"
+SHOW_BENCHMARK = os.environ.get("SHOW_BENCHMARK") == "1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STOP_FLAG = os.path.join(BASE_DIR, "stop.flag")
 PIPELINE_SCRIPT = "sinkronisasi_v8.py"
@@ -62,12 +51,12 @@ PROC: dict[str, Any] = {"proc": None, "log": None, "pasien": None,
                         "launched_at": None, "stopping": False, "last_rc": None}
 STATE: dict[str, Any] = {"slider_key": None, "slider_live": False}
 LIVE: dict[str, Any] = {"t0": None, "last_ts": -1.0, "zi": None}
-LIVE_LOCK = threading.Lock()      # build ulang & append ECG live tidak boleh saling menimpa
+LIVE_LOCK = threading.Lock()  # Kunci pembaruan grafik LIVE.
 _LABEL: dict[tuple, str] = {}
 _OVERVIEW_CACHE: dict[tuple, Any] = {}
 
 
-# ============================ kontrol pipeline ============================
+# Kontrol akuisisi.
 def proc_alive():
     p = PROC.get("proc")
     return p is not None and p.poll() is None
@@ -93,7 +82,7 @@ def _kill(p):
 
 def launch_pipeline(port, durasi_sec, nama_pasien):
     if os.path.exists(STOP_FLAG):
-        os.remove(STOP_FLAG)                       # sisa stop sesi sebelumnya
+        os.remove(STOP_FLAG)
     PROC.update(stopping=False, pasien=nama_pasien, last_rc=None,
                 launched_at=datetime.now(timezone.utc))
     cmd = [sys.executable, "-u", os.path.join(BASE_DIR, PIPELINE_SCRIPT)]
@@ -113,7 +102,7 @@ def stop_pipeline(timeout=30):
     PROC["stopping"] = True
     p = PROC.get("proc")
     if p is not None and p.poll() is None:
-        open(STOP_FLAG, "w").close()               # minta berhenti dengan sopan
+        open(STOP_FLAG, "w").close()
         try:
             p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -126,7 +115,7 @@ def stop_pipeline(timeout=30):
 atexit.register(stop_pipeline)
 
 
-# ============================ helper data ============================
+# Pembacaan dan pengolahan data.
 def _aware(dt):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
@@ -138,7 +127,7 @@ def mmss(sec):
 
 _SOS = None
 def bandpass(y, zi=None):
-    """Filter tampilan 0.5-40 Hz (hanya untuk display, data mentah tetap utuh)."""
+    """Filter sinyal ECG pada 0,5–40 Hz untuk visualisasi."""
     global _SOS
     y = np.asarray(y, dtype=float)
     if y.size == 0:
@@ -147,13 +136,13 @@ def bandpass(y, zi=None):
         _SOS = np.vstack([butter(2, 0.5, btype="highpass", fs=FS, output="sos"),
                           butter(2, 40.0, btype="lowpass", fs=FS, output="sos")])
     if zi is None:
-        zi = sosfilt_zi(_SOS) * y[0]               # hindari transient di awal jendela
+        zi = sosfilt_zi(_SOS) * y[0]
     yf, zo = sosfilt(_SOS, y, zi=zi)
     return yf, zo
 
 
 def latest_status():
-    """Satu query ringan per detik: sesi terakhir yang masuk & apakah masih aktif."""
+    """Ambil sesi terbaru dan periksa status keaktifannya."""
     d = coll_raw.find_one(sort=[("time", -1)], projection={"t0": 1, "time": 1, "meta.pasien": 1})
     if not d:
         return {"t0": None, "pasien": None, "active": False}
@@ -161,9 +150,9 @@ def latest_status():
     t_doc = _aware(d["time"])
     launched = PROC.get("launched_at")
     if proc_alive() and launched and t_doc >= launched - timedelta(seconds=2):
-        active = True                               # dokumen milik sesi yang diluncurkan dashboard
+        active = True
     else:
-        gen = getattr(d.get("_id"), "generation_time", None)   # waktu INSERT sebenarnya
+        gen = getattr(d.get("_id"), "generation_time", None)  # Waktu pembuatan ObjectId.
         if gen is not None:
             active = (now - _aware(gen)).total_seconds() < LIVE_FRESH_SEC
         else:
@@ -195,7 +184,7 @@ def ambil_chunks(pasien, t0, a, b):
 
 
 def overview_data(pasien, t0):
-    """Ringkasan seluruh sesi: min/max per chunk (dihitung di MongoDB), lalu digabung ke <= N bucket."""
+    """Ringkas rekaman dengan nilai minimum dan maksimum per blok."""
     q = {"meta.pasien": pasien, "t0": t0}
     try:
         rows = list(coll_raw.aggregate([
@@ -203,7 +192,7 @@ def overview_data(pasien, t0):
             {"$project": {"_id": 0, "s": "$ts_start",
                           "mn": {"$min": "$values"}, "mx": {"$max": "$values"}}},
         ], allowDiskUse=True))
-    except Exception:                               # cadangan: hitung di Python
+    except Exception:
         rows = [{"s": d["ts_start"], "mn": min(d["values"]), "mx": max(d["values"])}
                 for d in coll_raw.find(q, projection={"ts_start": 1, "values": 1})]
     rows = [r for r in rows if r.get("mn") is not None]
@@ -267,7 +256,7 @@ def ambil_seri(pasien, t0, modul, kunci, t_min=None):
 
 
 def blok_mean(x, y, n=TREND_MAX_POINTS):
-    """Ringkas deret panjang ke <= n titik (rata-rata per blok) agar tren tetap ringan."""
+    """Ringkas deret tren dengan rata-rata per blok."""
     if len(x) <= n:
         return x, y
     k = int(np.ceil(len(x) / n))
@@ -277,13 +266,11 @@ def blok_mean(x, y, n=TREND_MAX_POINTS):
     return xs.tolist(), ys.tolist()
 
 
-# ============================ figure ============================
+# Pembentukan grafik.
 _AX = dict(gridcolor="#17301b", zerolinecolor="#17301b", color="#9e9e9e")
 
 
 def figur_ecg(uirev="ecg", gl=True):
-    # LIVE memakai go.Scatter + list Python biasa: Plotly.extendTraces TIDAK bisa menambah data
-    # ke trace yang x/y-nya berupa array numpy (diserialisasi sebagai bdata) -> grafik berhenti.
     trace = go.Scattergl if gl else go.Scatter
     fig = go.Figure(trace(x=[], y=[], mode="lines", line=dict(color="#00e676", width=1.4)))
     fig.update_layout(
@@ -339,7 +326,7 @@ def figur_tren():
     return fig
 
 
-# ============================ layout ============================
+# Tata letak dashboard.
 app = Dash(__name__, update_title=None)
 app.title = "Patient Vital Sign Monitor"
 
@@ -402,12 +389,12 @@ app.layout = html.Div([
     dcc.Download(id="download-csv"),
     dcc.Store(id="store-status", data=None),
     dcc.Store(id="store-mode", data=None),
-    dcc.Interval(id="timer", interval=1000, n_intervals=0),                  # status (ringan, 1 query)
-    dcc.Interval(id="timer-live", interval=1000, n_intervals=0, disabled=True),  # hanya jalan saat LIVE
+    dcc.Interval(id="timer", interval=1000, n_intervals=0),
+    dcc.Interval(id="timer-live", interval=1000, n_intervals=0, disabled=True),
 ])
 
 
-# ============================ port & start/stop ============================
+# Pemilihan port dan kendali sesi.
 @app.callback(Output("pilih-port", "options"), Output("pilih-port", "value"),
               Input("btn-refresh-port", "n_clicks"), State("pilih-port", "value"))
 def isi_port(n, current):
@@ -454,7 +441,7 @@ def stop_now(n):
               Output("store-status", "data"),
               Input("timer", "n_intervals"), State("store-status", "data"))
 def tick(n, prev_status):
-    """Satu-satunya polling terus-menerus: status proses + 1 query sesi terakhir."""
+    """Perbarui status proses akuisisi dan sesi terbaru."""
     if proc_alive():
         if os.path.exists(STOP_FLAG) or PROC.get("stopping"):
             badge, sty, stop_dis, start_dis = "● STOPPING...", {"color": "#FB8C00"}, True, True
@@ -462,7 +449,7 @@ def tick(n, prev_status):
             badge, sty, stop_dis, start_dis = "● RUNNING", {"color": "#00e676"}, False, True
     else:
         p = PROC.get("proc")
-        if p is not None:                           # proses baru saja selesai sendiri
+        if p is not None:
             PROC["last_rc"] = p.poll()
             _close_log()
             PROC["proc"] = None
@@ -476,14 +463,14 @@ def tick(n, prev_status):
     return badge, sty, stop_dis, start_dis, (st if st != prev_status else no_update)
 
 
-# ============================ pilih pasien & sesi ============================
+# Pemilihan pasien dan rekaman.
 @app.callback(Output("pilih-pasien", "options"), Output("pilih-pasien", "value"),
               Input("store-status", "data"),
               State("pilih-pasien", "value"), State("pilih-pasien", "options"), State("follow-live", "value"))
 def isi_pasien(status, current, cur_opts, follow):
     names = sorted({str(p) for p in coll.distinct("meta.pasien") if p})
     status = status or {}
-    if status.get("pasien"):                         # data raw tiba sebelum vitals -> jangan sampai terlewat
+    if status.get("pasien"):  # ECG mentah dapat masuk sebelum hasil vital.
         names = sorted(set(names) | {str(status["pasien"])})
     if not SHOW_BENCHMARK:
         names = [p for p in names if not p.startswith("Benchmark_")]
@@ -534,12 +521,12 @@ def isi_sesi(pasien, status, current, cur_opts, follow):
     return (opts if opts != cur_opts else no_update), (new if new != current else no_update)
 
 
-# ============================ mode LIVE / REVIEW ============================
+# Mode LIVE dan REVIEW.
 @app.callback(Output("store-mode", "data"), Output("timer-live", "disabled"),
               Input("pilih-sesi", "value"), Input("store-status", "data"), Input("follow-live", "value"),
               State("pilih-pasien", "value"), State("store-mode", "data"))
 def calc_mode(sesi, status, follow, pasien, prev):
-    """Status LIVE dihitung di sini saja (bukan di tiap callback)."""
+    """Tentukan mode LIVE atau REVIEW untuk sesi pilihan."""
     if sesi is None or not pasien:
         mode = {"t0": None, "pasien": None, "live": False}
     else:
@@ -552,7 +539,7 @@ def calc_mode(sesi, status, follow, pasien, prev):
     return mode, (not mode["live"])
 
 
-# ============================ slider & navigasi (REVIEW) ============================
+# Navigasi REVIEW.
 @app.callback(Output("slider-pos", "max"), Output("slider-pos", "value"), Output("slider-pos", "disabled"),
               Output("btn-prev", "disabled"), Output("btn-next", "disabled"),
               Input("store-mode", "data"), Input("win-width", "value"), State("slider-pos", "value"))
@@ -564,9 +551,9 @@ def config_slider(mode, width, cur):
     if mode["live"]:
         val, off = smax, True
     elif STATE["slider_key"] != key:
-        val, off = 0, False                          # sesi baru: mulai dari awal sinyal
+        val, off = 0, False
     elif STATE["slider_live"]:
-        val, off = smax, False                       # baru keluar dari LIVE: lompat ke yang terbaru
+        val, off = smax, False
     else:
         val, off = min(int(cur or 0), smax), False
     STATE["slider_key"], STATE["slider_live"] = key, mode["live"]
@@ -590,16 +577,15 @@ def navigasi(prev, nxt, click, cur, smax, width):
     return int(min(max(val, 0), smax))
 
 
-# ============================ grafik ECG ============================
+# Grafik ECG.
 def live_figure(docs, t0):
-    """Gambar ulang SELURUH jendela LIVE dari data terbaru (stateless -> tidak pernah ada celah).
-    Data (10 + 2) detik terakhir difilter, lalu hanya 10 detik terakhir yang ditampilkan."""
+    """Filter data dan bentuk grafik untuk jendela LIVE."""
     fig = figur_ecg("live", gl=False)
     x, y = flatten_ecg(docs, t0)
     if x.size:
         yf, _ = bandpass(y)
         m = x >= x[-1] - LIVE_WINDOW_SEC
-        fig.data[0].x, fig.data[0].y = x[m].tolist(), yf[m].tolist()      # list biasa, bukan numpy
+        fig.data[0].x, fig.data[0].y = x[m].tolist(), yf[m].tolist()
     return fig
 
 
@@ -611,7 +597,7 @@ def ecg_window(mode, start, width):
     pasien, t0 = mode["pasien"], mode["t0"]
     if mode["live"]:
         if ctx.triggered_id in ("slider-pos", "win-width"):
-            return no_update                         # LIVE tidak bergantung pada slider
+            return no_update
         with LIVE_LOCK:
             last = coll_raw.find_one({"meta.pasien": pasien, "t0": t0}, sort=[("ts_start", -1)],
                                      projection={"ts_start": 1})
@@ -637,8 +623,7 @@ def ecg_window(mode, start, width):
               Input("timer-live", "n_intervals"), State("store-mode", "data"),
               prevent_initial_call=True)
 def ecg_live_tick(n, mode):
-    """Tiap detik: kirim ulang jendela 10 detik terakhir secara utuh. Tab yang tidak aktif boleh
-    melewatkan sekian tick; tick berikutnya langsung menampilkan kondisi terkini tanpa celah."""
+    """Perbarui grafik LIVE saat blok ECG baru tersedia."""
     if not mode or not mode.get("live"):
         return no_update
     t0 = mode["t0"]
@@ -649,7 +634,7 @@ def ecg_live_tick(n, mode):
         docs = list(coll_raw.find({"meta.pasien": mode["pasien"], "t0": t0, "ts_start": {"$gte": lo}},
                                   projection={"ts_start": 1, "values": 1, "fs": 1}).sort("ts_start", 1))
         if not docs or docs[-1]["ts_start"] <= LIVE["last_ts"]:
-            return no_update                         # belum ada chunk baru
+            return no_update
         LIVE["last_ts"] = docs[-1]["ts_start"]
         return live_figure(docs, t0)
 
@@ -679,7 +664,7 @@ def geser_kursor(start, width, mode):
     return p
 
 
-# ============================ kartu & info ============================
+# Kartu tanda vital.
 @app.callback(Output("card-hr", "children"), Output("card-hr", "style"),
               Output("card-rr", "children"), Output("card-rr", "style"),
               Output("card-rr-status", "children"),
@@ -709,7 +694,7 @@ def update_kartu(mode, start, width, n, smax):
     return cards + (info,)
 
 
-# ============================ tren ============================
+# Grafik tren.
 @app.callback(Output("tren-wrap", "hidden"), Output("btn-tren", "children"),
               Input("btn-tren", "n_clicks"), prevent_initial_call=True)
 def toggle_tren(n):
@@ -721,9 +706,9 @@ def toggle_tren(n):
               Input("store-mode", "data"), Input("btn-tren", "n_clicks"), Input("timer-live", "n_intervals"))
 def build_tren(mode, n_btn, n_tick):
     if not n_btn or n_btn % 2 == 0 or not mode or mode["t0"] is None:
-        return no_update                             # tren tersembunyi: tidak ada query sama sekali
+        return no_update
     if ctx.triggered_id == "timer-live" and (n_tick or 0) % 5:
-        return no_update                             # saat LIVE perbarui tren tiap 5 detik
+        return no_update  # Perbarui tren LIVE tiap 5 detik.
     pasien, t0 = mode["pasien"], mode["t0"]
     t_min = None
     if mode["live"]:
@@ -743,7 +728,7 @@ def build_tren(mode, n_btn, n_tick):
     return fig
 
 
-# ============================ export CSV ============================
+# Ekspor CSV.
 @app.callback(Output("download-csv", "data"),
               Input("btn-exp-vitals", "n_clicks"), Input("btn-exp-raw", "n_clicks"),
               State("store-mode", "data"), prevent_initial_call=True)

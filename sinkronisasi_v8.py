@@ -1,8 +1,4 @@
-"""
-SINKRONISASI V8 – entry point baru dengan instrumentasi RM1.
-Semua import diarahkan ke modul versi baru (sumber_shimmer_v2) dan proses
-menyertakan statistik per‑sesi. Kode asli (sinkronisasi_v7.py) tidak diubah.
-"""
+"""Akuisisi ECG, sinkronisasi timestamp, dan penyimpanan tanda vital."""
 
 import time
 import argparse
@@ -17,16 +13,14 @@ from datetime import datetime, timezone
 import numpy as np
 from pathlib import Path
 
-# Import pipeline workers (unaltered)
 from core.hr_pipeline import HRPipeline
 from core.rr_pipeline import RRPipeline
 from core.bp_pipeline import BPPipeline
-# Use instrumented source module
 from core.sumber_shimmer_v2 import buat_stream
 
 STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stop.flag")
 
-CHUNK_SEC = 0.5            # raw ECG chunk duration (seconds)
+CHUNK_SEC = 0.5
 
 DB_CONFIG = {
     "host": "localhost",
@@ -37,9 +31,7 @@ DB_CONFIG = {
     "collection_metrics": "session_metrics",
 }
 
-# ---------------------------------------------------------------------------
-# 1. ACQUISITION (MockAcquisitionProcess) – instrumented
-# ---------------------------------------------------------------------------
+
 class MockAcquisitionProcess(mp.Process):
     def __init__(self, fs, output_queues, results_queue, t0_shared,
                  t0_ready_event, wall_clock_anchor, realtime=False, port=None,
@@ -54,11 +46,10 @@ class MockAcquisitionProcess(mp.Process):
         self.realtime = realtime
         self.port = port
         self.session_id = session_id
-        self.manager_dict = manager_dict  # shared dict for final aggregation
-        self.duration_sec = duration_sec  # None = unlimited; e.g. 600.0 for 10 min
+        self.manager_dict = manager_dict
+        self.duration_sec = duration_sec
 
     def run(self):
-        # local statistics
         stats = {
             "samples_received": 0,
             "samples_timestamped": 0,
@@ -71,18 +62,16 @@ class MockAcquisitionProcess(mp.Process):
             "stop_reason": None,
         }
 
-        # pick source (real-time or replay)
+        # Pilih sumber ECG.
         dummy = self.realtime and str(self.port).upper() == "DUMMY"
         source_mod = __import__("core.sumber_dummy" if dummy else ("core.sumber_shimmer_v2" if self.realtime else "core.sumber_dataset"), fromlist=[''])
-        # forward selected COM port to the shimmer source (if realtime)
         if self.realtime:
             source_mod.PORT = self.port or source_mod.PORT
             it = iter(source_mod.buat_stream(port=self.port))
         else:
             it = iter(source_mod.buat_stream())
-        # source_stats will be collected after the stream ends via source_mod.get_stats()
 
-        first = next(it, None)        # menunggu sampai konek + sample pertama
+        first = next(it, None)
         if first is None:
             print("[ACQ] no sample received, session aborted")
             self.t0_ready_event.set()
@@ -95,7 +84,7 @@ class MockAcquisitionProcess(mp.Process):
             self.results_queue.put(("acq_stats", stats, self.session_id))
             return
 
-        t0 = time.monotonic()         # T0 sekarang diset SETELAH data pertama datang
+        t0 = time.monotonic()  # Tetapkan acuan sesi setelah sampel pertama tersedia.
         self.t0_shared.value = t0
         self.wall_clock_anchor.value = time.time()
         self.t0_ready_event.set()
@@ -107,10 +96,9 @@ class MockAcquisitionProcess(mp.Process):
         chunk_n = int(CHUNK_SEC * self.fs)
         start_idx_chunk = 0
         for val in chain([first], it):
-            if os.path.exists(STOP_FLAG):      # permintaan stop dari dashboard
+            if os.path.exists(STOP_FLAG):
                 stats["stop_reason"] = "stop_flag"
                 break
-            # auto-stop bila durasi yang diminta sudah tercapai
             if self.duration_sec is not None:
                 elapsed = time.monotonic() - t0
                 if elapsed >= self.duration_sec:
@@ -118,31 +106,26 @@ class MockAcquisitionProcess(mp.Process):
                     print(f"[ACQ] Durasi {self.duration_sec:.0f}s tercapai "
                           f"(aktual {elapsed:.2f}s), menghentikan akuisisi.")
                     break
-            t_terima = time.monotonic()        # waktu kedatangan asli
-            ts = t0 + (idx / self.fs)          # timestamp nominal (tetap)
+            t_terima = time.monotonic()  # Waktu penerimaan aktual.
+            ts = t0 + (idx / self.fs)  # Timestamp nominal.
             if ts_chunk is None:
                 ts_chunk = ts
                 start_idx_chunk = idx
-            # --- statistics update ---
             stats["samples_received"] += 1
             stats["samples_timestamped"] += 1
             stats["samples_distributed"] += 1
-            # send to workers (ts, val, t_terima, session_idx)
             for q in self.output_queues:
                 q.put((ts, float(val), t_terima, idx))
                 stats["worker_deliveries"] += 1
-            # build raw chunk
             chunk.append(float(val))
             if len(chunk) >= chunk_n:
-                # raw chunk message augmented with start/end indices
-                end_idx = idx  # current index inclusive
+                end_idx = idx
                 self.results_queue.put(("raw", ts_chunk, chunk, start_idx_chunk, end_idx, self.session_id))
                 stats["chunks_sent"] += 1
                 stats["samples_in_chunks"] += len(chunk)
                 chunk = []
                 ts_chunk = None
             idx += 1
-        # close generator iterator cleanly to trigger generator finally block
         if hasattr(it, "close"):
             try:
                 it.close()
@@ -150,20 +133,17 @@ class MockAcquisitionProcess(mp.Process):
                 print(f"[ACQ] error closing source iterator: {e}")
         if stats["stop_reason"] is None:
             stats["stop_reason"] = "source_exhausted_or_disconnected"
-        # handle remaining partial chunk
+        # Kirim blok terakhir meski belum penuh.
         if chunk:
             end_idx = idx - 1
             self.results_queue.put(("raw", ts_chunk, chunk, start_idx_chunk, end_idx, self.session_id))
             stats["chunks_sent"] += 1
             stats["samples_in_chunks"] += len(chunk)
-        # finalisation
         stats["acq_end_monotonic"] = time.monotonic()
         stats["source_mode"] = "realtime" if self.realtime else "replay"
         stats["acq_fs"] = self.fs
         stats["duration_target_sec"] = self.duration_sec
-        # collect source module statistics if available
         if not self.realtime:
-            # replay mode: Bluetooth stats are not applicable
             source_stats = {
                 "mode": "replay",
                 "packets_received": "not_applicable",
@@ -184,26 +164,15 @@ class MockAcquisitionProcess(mp.Process):
                 source_stats = {"error": str(e), "status": "not_measured"}
         if self.realtime and isinstance(source_stats, dict) and "mode" not in source_stats:
             source_stats["mode"] = "realtime"
-        # send source stats (optional)
         self.results_queue.put(("source_stats", source_stats, self.session_id))
-        # send acquisition stats (no sentinel yet)
         self.results_queue.put(("acq_stats", stats, self.session_id))
-        # sentinel for workers (DB writer will get sentinel later from orchestrator)
+        # Tandai akhir akuisisi untuk setiap worker.
         for q in self.output_queues:
             q.put(None)
-# ---------------------------------------------------------------------------
-# 2. PIPELINE WORKER – wrapper adds counters, forwards session_id
-# ---------------------------------------------------------------------------
+
+
 class PipelineWorker(mp.Process):
-    """Base class for HR/RR/BP workers.
-    Handles buffering, windowing, timing, and result emission.
-    Subclasses must define:
-      - name (str)
-      - window_sec (float)
-      - process_interval_sec (float)
-      - _make_pipeline(self) -> pipeline instance
-      - _compute(self, pipeline, window_signal, ts_end) -> result dict or None
-    """
+    """Kelola jendela dan hasil pemrosesan untuk modul HR, RR, dan BP."""
     def __init__(self, input_queue, results_queue, fs, t0_shared, ready_event, session_id=None):
         super().__init__()
         self.input_queue = input_queue
@@ -222,23 +191,19 @@ class PipelineWorker(mp.Process):
         }
 
     def run(self):
-        # Initialise pipeline
         pipeline = self._make_pipeline()
-        # Signal ready for main orchestrator
         self.ready_event.set()
         buffer = deque()
         last_run = None
         while True:
             item = self.input_queue.get()
             if item is None:
-                # send worker stats before exiting
                 self.results_queue.put(("worker_stats", self.name, self.stats, self.session_id))
                 break
-            # item = (ts, val, t_terima, session_idx)
             ts, val, t_terima, session_idx = item
             self.stats["input_samples_received"] += 1
             buffer.append((ts, val))
-            # drop old samples outside the sliding window
+            # Buang sampel di luar jendela.
             cutoff = ts - self.window_sec
             while buffer and buffer[0][0] < cutoff:
                 buffer.popleft()
@@ -261,7 +226,6 @@ class PipelineWorker(mp.Process):
                     self.stats["compute_no_result"] += 1
                     continue
                 self.stats["compute_success"] += 1
-                # attach timing and session info
                 result["_t_compute_start"] = compute_start
                 result["_t_compute_end"] = compute_end
                 result["_ts_end"] = ts
@@ -271,9 +235,7 @@ class PipelineWorker(mp.Process):
                 self.results_queue.put(("hasil", self.name, result))
                 self.stats["results_enqueued"] += 1
 
-# ---------------------------------------------------------------------------
-# 2a. HR, RR, BP workers – inherit from PipelineWorker
-# ---------------------------------------------------------------------------
+
 class HRWorker(PipelineWorker):
     name = "hr"
     window_sec = 10
@@ -283,6 +245,7 @@ class HRWorker(PipelineWorker):
     def _compute(self, pipeline, window_signal, ts_end):
         return pipeline.process(window_signal, timestamp=ts_end)
 
+
 class RRWorker(PipelineWorker):
     name = "rr"
     window_sec = 60
@@ -291,6 +254,7 @@ class RRWorker(PipelineWorker):
         return RRPipeline(fs=self.fs)
     def _compute(self, pipeline, window_signal, ts_end):
         return pipeline.process(window_signal, timestamp=ts_end)
+
 
 class BPWorker(PipelineWorker):
     name = "bp"
@@ -309,9 +273,6 @@ class BPWorker(PipelineWorker):
         return pipeline.process(window_signal, timestamp=ts_end)
 
 
-# ---------------------------------------------------------------------------
-# 3. DB WRITER – aggregates raw ECG and vital results, produces db_stats
-# ---------------------------------------------------------------------------
 class DBWriterProcess(mp.Process):
     def __init__(self, results_queue, stats_queue, t0_shared,
                  wall_clock_anchor, fs, nama_pasien="uji_coba", session_id=None):
@@ -323,17 +284,16 @@ class DBWriterProcess(mp.Process):
         self.fs = fs
         self.nama_pasien = nama_pasien
         self.session_id = session_id
-        self.db = None  # will be created lazily
+        self.db = None
 
-        # counters
         self.raw_stats = {
             "chunks_received": 0,
             "samples_received": 0,
             "chunks_inserted": 0,
             "chunks_failed": 0,
             "samples_verified": 0,
-            "insert_errors_total": 0,      # total count (tidak dibatasi)
-            "insert_errors_sample": [],    # hanya 20 contoh pertama
+            "insert_errors_total": 0,
+            "insert_errors_sample": [],
         }
         self.vital_stats = {
             "hr": {"received": 0, "insert_success": 0, "insert_failed": 0},
@@ -341,14 +301,14 @@ class DBWriterProcess(mp.Process):
             "bp": {"received": 0, "insert_success": 0, "insert_failed": 0},
         }
         self.session_summaries = []
-        self.raw_chunk_ranges = []   # list of (idx_start, idx_end) for integrity check
+        self.raw_chunk_ranges = []
 
     def _get_db(self):
         if self.db is None:
             from pymongo import MongoClient
             client = MongoClient(DB_CONFIG["host"], DB_CONFIG["port"], serverSelectionTimeoutMS=2000)
             db = client[DB_CONFIG["db"]]
-            # Ensure timeseries collections exist with proper schema
+            # Siapkan koleksi deret waktu.
             for coll_name in (DB_CONFIG["collection"], DB_CONFIG["collection_raw"]):
                 if coll_name not in db.list_collection_names():
                     try:
@@ -388,7 +348,7 @@ class DBWriterProcess(mp.Process):
                         "at_idx": start,
                         "overlap_to": min(end, expected_next - 1),
                     })
-            # always advance expected_next to cover the current chunk end
+            # Pertahankan indeks berikutnya di luar rentang yang tercakup.
             expected_next = max(expected_next or 0, end + 1)
         return {
             "status": "verified",
@@ -399,7 +359,7 @@ class DBWriterProcess(mp.Process):
             "gaps_found": len(gaps),
             "total_gap_samples": sum(g["count"] for g in gaps),
             "duplicate_chunk_starts": len(duplicates),
-            "gap_details": gaps[:20],   # cap at first 20 to avoid huge docs
+            "gap_details": gaps[:20],
         }
 
     def run(self):
@@ -412,7 +372,7 @@ class DBWriterProcess(mp.Process):
                 _, ts_start, values, idx_start, idx_end, session_id = msg
                 self.raw_stats["chunks_received"] += 1
                 self.raw_stats["samples_received"] += len(values)
-                self.raw_chunk_ranges.append((idx_start, idx_end))  # for integrity check
+                self.raw_chunk_ranges.append((idx_start, idx_end))
                 try:
                     t0 = self.t0_shared.value
                     t_wall = datetime.fromtimestamp(
@@ -496,7 +456,7 @@ class DBWriterProcess(mp.Process):
                 _, worker_name, wstats, session_id = msg
                 wstats["session_id"] = session_id
                 self.session_summaries.append({"type": "worker", "worker": worker_name, "data": wstats})
-        # after loop: run integrity check, and query readback verification from DB
+        # Periksa indeks dan cocokkan jumlah data tersimpan.
         sid = self.session_id or "unknown"
         integrity = self._check_integrity()
 
@@ -551,12 +511,12 @@ class DBWriterProcess(mp.Process):
             "t0": self.t0_shared.value,
             "wall_clock_anchor": self.wall_clock_anchor.value,
         }
-        # try insert into metrics collection, fallback to JSON file
+        # Simpan metrik ke JSON jika penulisan ke MongoDB gagal.
         insert_ok = False
         try:
             self._get_db()
             self.coll_metrics.insert_one(final)
-            final.pop("_id", None)   # strip ObjectId so final is JSON-serializable
+            final.pop("_id", None)
             insert_ok = True
         except Exception as e:
             print(f"[DB] session_metrics insert failed: {e}, writing to fallback JSON")
@@ -566,12 +526,9 @@ class DBWriterProcess(mp.Process):
             out_path.write_text(json.dumps(final, indent=2, default=str), encoding="utf-8")
             print(f"[DB] fallback metrics saved to {out_path}")
         final["_metrics_insert_ok"] = insert_ok
-        # push to stats_queue for orchestrator logging (safe to json.dumps)
         self.stats_queue.put(final)
 
-# ---------------------------------------------------------------------------
-# 4. ORCHESTRATOR – builds processes, aggregates final summary
-# ---------------------------------------------------------------------------
+
 def main():
     if os.path.exists(STOP_FLAG):
         try:
@@ -605,13 +562,11 @@ def main():
     wall_clock_anchor = manager.Value('d', 0.0)
     ready_events = [mp.Event() for _ in range(4)]
 
-    # queues for workers
     q_hr = mp.Queue()
     q_rr = mp.Queue()
     q_bp = mp.Queue()
     output_queues = [q_hr, q_rr, q_bp]
 
-    # acquisition
     acq = MockAcquisitionProcess(
         fs=128,
         output_queues=output_queues,
@@ -623,31 +578,24 @@ def main():
         port=args.port,
         session_id=session_id,
         manager_dict=None,
-        duration_sec=args.durasi,    # None = no auto-stop; float = stop after N seconds
+        duration_sec=args.durasi,
     )
-    # workers
     hr_worker = HRWorker(q_hr, results_queue, fs=128, t0_shared=t0_shared, ready_event=ready_events[1], session_id=session_id)
     rr_worker = RRWorker(q_rr, results_queue, fs=128, t0_shared=t0_shared, ready_event=ready_events[2], session_id=session_id)
     bp_worker = BPWorker(q_bp, results_queue, fs=128, t0_shared=t0_shared, ready_event=ready_events[3], session_id=session_id)
-    # DB writer
     db_writer = DBWriterProcess(results_queue, stats_queue, t0_shared, wall_clock_anchor, fs=128, nama_pasien=args.pasien, session_id=session_id)
 
-    # start all
     for p in (acq, hr_worker, rr_worker, bp_worker, db_writer):
         p.start()
 
-    # Proper shutdown sequence:
-    # 1. Wait for acquisition to finish (it sends sentinels to workers when done)
+    # Tunggu akuisisi dan worker sebelum menutup penulis basis data.
     acq.join()
     print("[ORCH] Acquisition finished.")
-    # 2. Wait for all workers to finish (they send worker_stats to results_queue then exit)
     hr_worker.join()
     rr_worker.join()
     bp_worker.join()
     print("[ORCH] All workers finished.")
-    # 3. Now send exactly ONE sentinel to DB writer so it knows all results are in
     results_queue.put(None)
-    # 4. Wait for DB writer to push final metrics and exit
     try:
         final_metrics = stats_queue.get(timeout=35)
     except Exception as e:
@@ -656,6 +604,7 @@ def main():
     db_writer.join(timeout=10)
     print("[ORCH] Session finished, metrics collected.")
     print(json.dumps(final_metrics, indent=2, default=str))
+
 
 if __name__ == "__main__":
     main()
