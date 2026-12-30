@@ -4,7 +4,7 @@ Source code penelitian skripsi Muhammad Farkhan Fadillah, Program Studi Teknik K
 
 Sistem pemantauan Heart Rate (HR), Respiratory Rate (RR), dan Blood Pressure (BP) dari sinyal ECG menggunakan Python, multiprocessing, sinkronisasi timestamp terpusat, MongoDB, dan dashboard web lokal.
 
-## 1. Pengambilan source code
+## 1. Cloning source code
 
 Repositori: https://github.com/ApricotSch/SISTEM-MONITORING-TANDA-VITAL
 
@@ -28,11 +28,11 @@ Masuk ke direktori hasil clone:
 cd SISTEM-MONITORING-TANDA-VITAL
 ```
 
-Alternatifnya, unduh seluruh folder source code dari Google Drive atau gunakan Download ZIP pada GitHub, kemudian ekstrak. Jangan menggabungkan seluruh file ke satu folder. Jalankan perintah dari direktori kerja yang berisi `dashboard_v9.py` dan `sinkronisasi_v8.py`. Jika repositori bersifat privat, mintalah akses kepada pemiliknya.
+Alternatifnya, unduh seluruh folder source code dari Google Drive atau gunakan Download ZIP pada GitHub, kemudian ekstrak. Jangan menggabungkan seluruh file ke satu folder. Jalankan perintah dari direktori kerja yang berisi `dashboard_v9.py` dan `sinkronisasi_v8.py`.
 
 ## 2. Struktur direktori
 
-Berikut struktur minimum yang diharapkan berdasarkan jalur impor dan pemuatan file pada program. Pertahankan struktur lengkap repositori, termasuk file lain yang tidak tercantum di bawah ini.
+Berikut struktur berdasarkan jalur import dan file pada program. Pertahankan struktur lengkap repositori, termasuk file lain yang tidak tercantum di bawah ini.
 
 ```text
 SISTEM-MONITORING-TANDA-VITAL/
@@ -44,8 +44,7 @@ SISTEM-MONITORING-TANDA-VITAL/
 │   ├── bp_pipeline.py
 │   ├── sumber_shimmer_v2.py
 │   ├── sumber_dataset.py
-│   ├── sumber_dummy.py
-│   └── part_1.mat             # dataset REPLAY, jika tersedia
+│   └── sumber_dummy.py
 ├── algo/
 │   └── pan_tompkins_plus_plus_v2.py
 ├── model/
@@ -58,13 +57,13 @@ SISTEM-MONITORING-TANDA-VITAL/
 └── README.md
 ```
 
-File model dan urutan fitur harus tersedia agar estimasi BP dapat dijalankan. Jangan mengganti model atau urutan fitur tanpa memeriksa kompatibilitasnya.
+File model dan urutan fitur harus tersedia agar estimasi BP dapat dijalankan.
 
 ## 3. Persiapan lingkungan
 
 - Windows 10/11 (panduan perintah berikut menggunakan Windows).
-- Python 3.11 disarankan sebagai titik awal; gunakan versi Python lingkungan penelitian asli apabila diketahui.
-- MongoDB Community Server yang mendukung time-series collections (MongoDB 5.0 atau lebih baru; gunakan rilis yang masih didukung).
+- Python 3.11
+- MongoDB Community Server yang mendukung time-series collections (MongoDB 5.0 atau lebih baru)
 - Browser web.
 - Shimmer3 ECG dan koneksi Bluetooth untuk akuisisi langsung. Perangkat tidak diperlukan untuk pengujian DUMMY atau REPLAY.
 
@@ -155,7 +154,7 @@ Buka http://127.0.0.1:8050 pada browser. Dashboard akan menjalankan `sinkronisas
 | Sumber | Penggunaan |
 |---|---|
 | DUMMY ECG 128 Hz (uji RM2) | Pengujian awal tanpa sensor dengan sinyal sintetis. |
-| REPLAY dataset (no Shimmer) | Memutar dataset ECG dari `core/part_1.mat` apabila tersedia. |
+| REPLAY dataset (no Shimmer) | Memutar dataset ECG dari `core/part_1.mat`. File dataset tidak di include. |
 | COM port Shimmer3 | Akuisisi ECG langsung dari perangkat yang terhubung melalui Bluetooth. |
 
 Untuk Shimmer3, pasangkan perangkat melalui Bluetooth, pastikan kanal ECG dan konfigurasi sampling sesuai penelitian, lalu pilih COM port yang benar. Gunakan tombol refresh port jika diperlukan.
@@ -184,7 +183,7 @@ python sinkronisasi_v8.py --replay --pasien Uji_Replay --durasi 120
 
 Daftar argumen dapat diperiksa menggunakan `python sinkronisasi_v8.py --help`.
 
-## 6. Pemecahan masalah
+## 6. Troubleshooting
 
 | Kendala | Pemeriksaan |
 |---|---|
@@ -201,5 +200,3 @@ Daftar argumen dapat diperiksa menggunakan `python sinkronisasi_v8.py --help`.
 Pertahankan salinan source code asli sebagai baseline penelitian. Program pembanding naive dan skrip analisis RM1/RM2/RM3, jika disertakan dalam repositori, merupakan perangkat pengujian dan bukan pengganti pipeline utama. Gunakan opsi `--help` pada masing-masing skrip untuk mengetahui parameter pengujian.
 
 Sistem merupakan prototipe penelitian, bukan perangkat medis yang telah tervalidasi secara klinis. Jangan menggunakan hasil estimasi sebagai dasar keputusan medis. Jangan menyertakan data pribadi subjek, kredensial, atau database penelitian yang tidak diizinkan dalam repositori publik.
-
-Dokumentasi ini disusun berdasarkan source code yang tersedia. Struktur repositori aktual dan keberhasilan instalasi bersih perlu dikonfirmasi sebelum serah terima akhir.
