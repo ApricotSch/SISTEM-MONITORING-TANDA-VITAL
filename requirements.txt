@@ -1,0 +1,13 @@
+# Dependensi sistem monitoring dan analisis pengujian.
+# Versi persis lingkungan penelitian perlu dikonfirmasi pada komputer asal.
+numpy
+scipy
+scikit-learn
+joblib
+pyserial
+pyshimmer
+pymongo
+dash>=3.0
+plotly
+matplotlib
+tzdata
